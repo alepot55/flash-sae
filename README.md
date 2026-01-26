@@ -73,8 +73,8 @@ flowchart TB
 ## Benchmarks
 
 <p align="center">
-<img src="assets/benchmark_comparison.png" alt="Benchmark Comparison" width="48%">
-<img src="assets/memory_efficiency.png" alt="Memory Efficiency" width="48%">
+<img src="assets/benchmark_comparison.png" alt="Benchmark Comparison" width="48%" height="280">
+<img src="assets/memory_efficiency.png" alt="Memory Efficiency" width="48%" height="280">
 </p>
 
 | Operation | PyTorch | Flash-SAE | Speedup | Memory Saved |
