@@ -72,9 +72,10 @@ flowchart TB
 
 ## Benchmarks
 
-### Performance Comparison
-
-![Benchmark Comparison](assets/benchmark_comparison.png)
+<p align="center">
+<img src="assets/benchmark_comparison.png" alt="Benchmark Comparison" width="48%">
+<img src="assets/memory_efficiency.png" alt="Memory Efficiency" width="48%">
+</p>
 
 | Operation | PyTorch | Flash-SAE | Speedup | Memory Saved |
 |-----------|---------|-----------|---------|--------------|
@@ -84,13 +85,9 @@ flowchart TB
 
 *RTX 4070, batch=1024, d_model=4096, n_features=65536, k=64, bfloat16*
 
-### Memory Efficiency
-
-![Memory Efficiency](assets/memory_efficiency.png)
-
-### Speedup Scaling
-
-![Speedup Scaling](assets/speedup_scaling.png)
+<p align="center">
+<img src="assets/speedup_scaling.png" alt="Speedup Scaling" width="60%">
+</p>
 
 <details>
 <summary><strong>Why is the decoder so much faster?</strong></summary>
