@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flash-sae"
+version = "0.1.0"
+description = "High-performance Triton kernels for Sparse Autoencoders (Top-K architecture)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Flash-SAE Contributors"}
+]
+keywords = ["sparse-autoencoder", "triton", "gpu", "interpretability", "mechanistic-interpretability"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.4.0",
+    "triton>=3.0.0",
+    "einops>=0.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-benchmark>=4.0",
+    "black>=24.0",
+    "ruff>=0.1.0",
+]
+benchmark = [
+    "matplotlib>=3.8",
+    "pandas>=2.0",
+    "tabulate>=0.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/flash-sae/flash-sae"
+Documentation = "https://github.com/flash-sae/flash-sae#readme"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["flash_sae*"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310", "py311", "py312"]
+
+[tool.ruff]
+line-length = 100
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"
