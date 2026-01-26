@@ -60,9 +60,9 @@ flowchart TB
     S --> Decoder
     Decoder --> Y
     
-    style Encoder fill:#e0f2fe,stroke:#6366f1,stroke-width:2px
-    style Decoder fill:#d1fae5,stroke:#10b981,stroke-width:2px
-    style Sparse fill:#fef3c7,stroke:#f59e0b,stroke-width:2px
+    style Encoder fill:#93c5fd,stroke:#1e40af,stroke-width:2px,color:#1e3a5f
+    style Decoder fill:#86efac,stroke:#166534,stroke-width:2px,color:#14532d
+    style Sparse fill:#fcd34d,stroke:#b45309,stroke-width:2px,color:#78350f
 ```
 
 **Key Insight:** The encoder outputs only `k` active features per sample (not all `n_features`), enabling massive memory savings and sparse decoder operations.
