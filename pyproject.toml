@@ -43,8 +43,8 @@ benchmark = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/flash-sae/flash-sae"
-Documentation = "https://github.com/flash-sae/flash-sae#readme"
+Homepage = "https://github.com/alepot55/flash-sae"
+Documentation = "https://github.com/alepot55/flash-sae#readme"
 
 [tool.setuptools.packages.find]
 where = ["."]
