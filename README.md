@@ -60,6 +60,7 @@ flowchart TB
     S --> Decoder
     Decoder --> Y
     
+    linkStyle 0,1,2 stroke:#000000,stroke-width:2px
     style Encoder fill:#93c5fd,stroke:#1e40af,stroke-width:2px,color:#1e3a5f
     style Decoder fill:#86efac,stroke:#166534,stroke-width:2px,color:#14532d
     style Sparse fill:#fcd34d,stroke:#b45309,stroke-width:2px,color:#78350f
