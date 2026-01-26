@@ -60,7 +60,7 @@ def plot_benchmark_comparison():
     Bar chart comparing PyTorch vs Flash-SAE latency.
     Based on actual benchmark results from RTX 4070.
     """
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(9, 5))
     
     operations = ['Encoder\n(matmul+act+topk)', 'Decoder\n(sparse→dense)', 'Full Forward']
     pytorch_times = [22.9, 18.0, 40.9]  # ms
@@ -145,7 +145,7 @@ def plot_memory_efficiency():
     """
     Stacked bar chart showing memory usage comparison.
     """
-    fig, ax = plt.subplots(figsize=(8, 5))
+    fig, ax = plt.subplots(figsize=(9, 5))
     
     categories = ['Encoder\nActivations', 'Decoder\nIntermediate', 'Total']
     pytorch_mem = [536, 64, 600]    # MB (naive: batch * n_features * 4 bytes)
