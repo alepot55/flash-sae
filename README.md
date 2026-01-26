@@ -34,7 +34,7 @@ flowchart TB
         X["Input x<br/>[batch, d_model]"]
     end
     
-    subgraph Encoder["FUSED ENCODER (Triton Kernel)"]
+    subgraph Encoder["FUSED ENCODER"]
         E1["Linear: x @ W_enc + b_enc"]
         E2["Activation: ReLU / JumpReLU"]
         E3["TopK: Select k largest"]
@@ -45,7 +45,7 @@ flowchart TB
         S["values + indices<br/>[batch, k]"]
     end
     
-    subgraph Decoder["FUSED DECODER (Triton Kernel)"]
+    subgraph Decoder["FUSED DECODER"]
         D1["Sparse gather: Σ aᵢ · W_dec[iₖ]"]
         D2["Reads only k rows, not all N"]
         D1 --> D2
