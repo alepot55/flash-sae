@@ -101,7 +101,7 @@ The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, 
 
 ## Limits
 
-- **The comparison is with a dense decoder.** PyTorch's `embedding_bag` gives the same result and also skips the zeros. I did not measure it.
+- **The comparison is with a dense decoder.** PyTorch's `embedding_bag` gives the same result and also skips the zeros. That path is not measured here.
 - **The times come from one card, an RTX 4070.** They are written in [generate_figures.py](scripts/generate_figures.py), and the raw output of the benchmark is not in the repository. Each total equals the encoder plus the decoder to the decimal, so read it as a sum.
 - **The kernel is for the forward pass.** Its backward pass, which training needs, is a Python loop: 65,536 rounds for 1,024 tokens with 64 features each. With `use_triton=True` the penalty `l1_coef` has no effect on the gradient.
 - **Ghost gradients are on by default: switch them off.** They are a term of the loss that should revive the features no token uses. Here the term rewards a larger error, and on a GPU it has no gradient once 32 features are dead.
