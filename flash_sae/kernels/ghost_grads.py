@@ -1,32 +1,23 @@
 """
-Ghost Gradients: Dead Latent Recovery for SAEs.
+Ghost gradients: bring back the features that no token uses.
 
-Implements efficient gradient computation for "dead" neurons (features that
-haven't fired in a while) to pull them back towards the data distribution.
+A feature whose activation is always 0 gets no gradient. The ghost term lets the dead
+features alone, with exp in place of ReLU, rebuild what the others missed:
 
-Mathematical formulation:
-    ghost_grad[j] = residual @ W_enc[:, j]  for j in dead_indices
-    
-Where:
-    - residual = x - x_recon  [batch, d_model]
-    - W_enc [d_model, n_features]
-    - dead_indices: set of feature indices with activation count = 0
+    ghost = exp(x @ W_enc[:, dead] + b_enc[dead]) @ W_dec[dead]
+    loss  = mse(ghost, x - x_recon)
 
-The Problem:
-    Naive: residual @ W_enc followed by masking -> O(batch * d_model * n_features)
-    
-The Solution:
-    Masked Sparse Matmul: Load only W_enc columns for dead features -> O(batch * d_model * n_dead)
-    
-For typical training: n_dead << n_features (1-5%), giving 20-100x speedup.
+The ghost output is scaled to half the length of the residual, and the loss to the size
+of the reconstruction loss. Both scales, and the residual, are constants for the gradient.
 
-Reference: "Scaling Monosemanticity" (Anthropic, 2024) - Appendix on dead neuron recovery
+Reference: Jermyn and Templeton, "Ghost Grads", Circuits Updates, January 2024
 """
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
-from typing import Tuple, Optional
+from typing import Optional, Tuple
 
 
 @triton.jit
@@ -115,124 +106,25 @@ def _ghost_grads_kernel(
     )
 
 
-@triton.jit
-def _ghost_grads_weight_kernel(
-    # Inputs
-    residual_ptr,           # [batch, d_model]
-    ghost_grads_ptr,        # [batch, n_dead] - gradients from forward
-    dead_indices_ptr,       # [n_dead]
-    # Output
-    grad_W_enc_ptr,         # [d_model, n_features] - accumulated sparse grads
-    # Shapes
-    batch_size,
-    d_model,
-    n_dead,
-    n_features,
-    # Strides
-    stride_res_b, stride_res_d,
-    stride_ghost_b, stride_ghost_d,
-    stride_W_d, stride_W_f,
-    # Blocks
-    BLOCK_D: tl.constexpr,
-    BLOCK_DEAD: tl.constexpr,
-):
-    """
-    Backward kernel: Accumulate gradients for W_enc at dead indices.
-    
-    Computes: grad_W_enc[:, dead_indices] += residual.T @ ghost_grads
-    
-    This is the outer product of residual (d_model dimension) and ghost_grads.
-    """
-    pid_d = tl.program_id(0)
-    pid_dead = tl.program_id(1)
-    
-    d_start = pid_d * BLOCK_D
-    d_offs = d_start + tl.arange(0, BLOCK_D)
-    d_mask = d_offs < d_model
-    
-    dead_start = pid_dead * BLOCK_DEAD
-    dead_offs = dead_start + tl.arange(0, BLOCK_DEAD)
-    dead_mask = dead_offs < n_dead
-    
-    # Load dead indices
-    dead_feat_indices = tl.load(
-        dead_indices_ptr + dead_offs,
-        mask=dead_mask,
-        other=0
-    )
-    
-    # Accumulator: [BLOCK_D, BLOCK_DEAD]
-    acc = tl.zeros([BLOCK_D, BLOCK_DEAD], dtype=tl.float32)
-    
-    # Accumulate over batch
-    for b in range(batch_size):
-        # Load residual[b, d_offs]
-        res = tl.load(
-            residual_ptr + b * stride_res_b + d_offs * stride_res_d,
-            mask=d_mask,
-            other=0.0
-        )
-        
-        # Load ghost_grads[b, dead_offs]
-        grad = tl.load(
-            ghost_grads_ptr + b * stride_ghost_b + dead_offs * stride_ghost_d,
-            mask=dead_mask,
-            other=0.0
-        )
-        
-        # Outer product: [BLOCK_D] x [BLOCK_DEAD] -> [BLOCK_D, BLOCK_DEAD]
-        acc += res[:, None] * grad[None, :]
-    
-    # Atomic add to grad_W_enc (since multiple batches accumulate)
-    for i in range(BLOCK_D):
-        for j in range(BLOCK_DEAD):
-            d_idx = d_start + i
-            dead_local = dead_start + j
-            if d_idx < d_model and dead_local < n_dead:
-                feat_idx = tl.load(dead_indices_ptr + dead_local)
-                val = tl.sum(tl.where(
-                    (tl.arange(0, BLOCK_D) == i)[:, None] & (tl.arange(0, BLOCK_DEAD) == j)[None, :],
-                    acc,
-                    0.0
-                ))
-                tl.atomic_add(grad_W_enc_ptr + d_idx * stride_W_d + feat_idx * stride_W_f, val)
-
-
 def compute_ghost_grads(
     residual: torch.Tensor,
     W_enc: torch.Tensor,
     dead_mask: torch.Tensor,
-    return_weight_grads: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Compute ghost gradients for dead latents.
-    
-    Ghost gradients allow dead neurons (features that never fire) to receive
-    gradients that pull them towards the data distribution. This is crucial
-    for preventing feature collapse in SAE training.
-    
-    Mathematical formulation:
-        For each dead feature j:
-            ghost_grad[j] = mean_batch(residual @ W_enc[:, j])
-            
-        The gradient update pulls W_enc[:, j] to point towards regions
-        of high reconstruction error, encouraging the feature to activate.
-    
+    Multiply the residual by the encoder columns of the dead features only.
+
+    It says how much each dead feature points towards the error. The loss below does
+    not use it, and no gradient passes through the kernel.
+
     Args:
         residual: Reconstruction residual [batch, d_model]
         W_enc: Encoder weights [d_model, n_features]
         dead_mask: Boolean mask of dead features [n_features]
-        return_weight_grads: Also compute gradients for W_enc[dead]
-        
+
     Returns:
-        ghost_grads: Gradients for dead features [batch, n_dead]
+        products: residual @ W_enc[:, dead_indices] [batch, n_dead]
         dead_indices: Indices of dead features [n_dead]
-        grad_W_enc: (optional) Weight gradients [d_model, n_features] (sparse)
-        
-    Performance:
-        For n_features=65536, n_dead=1000 (1.5%):
-        - Naive: 65536 * d_model * batch FLOPs
-        - Sparse: 1000 * d_model * batch FLOPs (~65x speedup)
     """
     assert residual.dim() == 2
     assert W_enc.dim() == 2
@@ -252,22 +144,12 @@ def compute_ghost_grads(
         return (
             torch.empty(batch_size, 0, device=residual.device, dtype=residual.dtype),
             dead_indices,
-            None
         )
     
     # For small n_dead or CPU, use PyTorch
     if n_dead < 32 or not residual.is_cuda:
-        ghost_grads = residual @ W_enc[:, dead_indices]
-        
-        if return_weight_grads:
-            # grad_W_enc[:, dead_indices] = residual.T @ (some_activation_grad)
-            # For ghost grads, we want to pull towards residual direction
-            grad_W_enc = torch.zeros_like(W_enc)
-            grad_W_enc[:, dead_indices] = residual.T @ torch.ones_like(ghost_grads)
-            return ghost_grads, dead_indices, grad_W_enc
-        
-        return ghost_grads, dead_indices, None
-    
+        return residual @ W_enc[:, dead_indices], dead_indices
+
     # Triton kernel
     ghost_grads = torch.empty(batch_size, n_dead, device=residual.device, dtype=residual.dtype)
     
@@ -292,67 +174,57 @@ def compute_ghost_grads(
         BLOCK_DEAD=BLOCK_DEAD,
     )
     
-    grad_W_enc = None
-    if return_weight_grads:
-        # Compute weight gradients for dead features
-        # This is more expensive, so often done separately
-        grad_W_enc = torch.zeros_like(W_enc)
-        
-        # For now, use PyTorch - the Triton kernel for this is complex
-        # grad_W = residual.T @ ones_like(ghost_grads_scaled)
-        # The "ghost gradient" weight update is: W_enc[:, dead] += lr * residual.mean(0, keepdim=True).T @ ghost_scale
-        grad_W_enc[:, dead_indices] = residual.mean(dim=0, keepdim=True).T.expand(-1, n_dead)
-    
-    return ghost_grads, dead_indices, grad_W_enc
+    return ghost_grads, dead_indices
 
 
 def compute_ghost_loss(
-    ghost_grads: torch.Tensor,
-    dead_indices: torch.Tensor,
-    n_features: int,
-    ghost_coef: float = 0.1,
+    x: torch.Tensor,
+    x_recon: torch.Tensor,
+    W_enc: torch.Tensor,
+    b_enc: torch.Tensor,
+    W_dec: torch.Tensor,
+    dead_mask: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Compute ghost gradient loss term.
-    
-    The ghost loss encourages dead features to activate by pushing their
-    encoder directions towards high-error regions of the input distribution.
-    
-    Loss formulation:
-        L_ghost = -ghost_coef * mean(|ghost_grads|)
-        
-    The negative sign means we're maximizing the alignment between dead
-    feature directions and the reconstruction residual.
-    
+    Loss of the dead features as if they had to rebuild the residual.
+
     Args:
-        ghost_grads: Ghost gradients [batch, n_dead]
-        dead_indices: Indices of dead features [n_dead]
-        n_features: Total number of features
-        ghost_coef: Coefficient for ghost loss
-        
+        x: Input [batch, d_model]
+        x_recon: Reconstruction [batch, d_model]
+        W_enc: Encoder weights [d_model, n_features]
+        b_enc: Encoder bias [n_features]
+        W_dec: Decoder weights [n_features, d_model]
+        dead_mask: Boolean mask of dead features [n_features]
+
     Returns:
-        Ghost loss (scalar tensor)
+        A scalar as large as the reconstruction loss. Its gradient reaches only the
+        weights of the dead features
     """
-    if ghost_grads.shape[1] == 0:
-        return torch.tensor(0.0, device=ghost_grads.device)
-    
-    # L2 norm of ghost grads, normalized by number of dead features
-    ghost_norm = torch.norm(ghost_grads, dim=0).mean()
-    
-    # Scale by ratio of dead features (so loss magnitude is stable)
-    dead_ratio = ghost_grads.shape[1] / n_features
-    
-    return -ghost_coef * ghost_norm * dead_ratio
+    dead = torch.nonzero(dead_mask, as_tuple=True)[0]
+    if dead.numel() == 0:
+        return x.new_zeros(())
+
+    # exp overflows early in 16 bits
+    x = x.detach().float()
+    residual = x - x_recon.detach().float()
+    pre_act = x @ W_enc[:, dead].float() + b_enc[dead].float()
+    # A constant for each sample goes away in the scale below, and keeps exp finite
+    pre_act = pre_act - pre_act.detach().max(dim=-1, keepdim=True).values
+    ghost = torch.exp(pre_act) @ W_dec[dead].float()
+
+    eps = 1e-8
+    scale = residual.norm(dim=-1, keepdim=True) / (2 * ghost.detach().norm(dim=-1, keepdim=True) + eps)
+    loss = F.mse_loss(ghost * scale, residual)
+    return loss * (residual.pow(2).mean() / (loss.detach() + eps))
 
 
 class DeadLatentTracker:
     """
     Tracks feature activation counts for dead neuron detection.
     
-    A feature is considered "dead" if it hasn't activated in the last
-    `window_size` batches. The tracker uses exponential moving average
-    for smooth decay.
-    
+    A feature is dead when the moving average of its uses in a batch is below a
+    threshold. `window_size` is the number of batches the average looks back on.
+
     Example:
         >>> tracker = DeadLatentTracker(n_features=65536, window_size=1000)
         >>> for batch_idx, (values, indices) in enumerate(training_loop):
@@ -366,12 +238,12 @@ class DeadLatentTracker:
         self,
         n_features: int,
         window_size: int = 1000,
-        decay: float = 0.999,
+        decay: Optional[float] = None,
         device: str = "cuda",
     ):
         self.n_features = n_features
         self.window_size = window_size
-        self.decay = decay
+        self.decay = 1 - 1 / window_size if decay is None else decay
         self.device = device
         
         # Activation counts (EMA)
@@ -428,78 +300,3 @@ class DeadLatentTracker:
         """Reset activation counts."""
         self.activation_ema.zero_()
         self.update_count = 0
-
-
-class GhostGradientMixin:
-    """
-    Mixin class adding ghost gradient support to SAE modules.
-    
-    Add this to FlashSAE via multiple inheritance or composition.
-    """
-    
-    def init_ghost_tracking(
-        self,
-        window_size: int = 1000,
-        ghost_coef: float = 0.1,
-    ) -> None:
-        """Initialize ghost gradient tracking."""
-        self.dead_tracker = DeadLatentTracker(
-            n_features=self.config.n_features,
-            window_size=window_size,
-            device=self.W_enc.device,
-        )
-        self.ghost_coef = ghost_coef
-    
-    def compute_ghost_loss(
-        self,
-        x: torch.Tensor,
-        x_recon: torch.Tensor,
-        indices: torch.Tensor,
-        dead_threshold: float = 0.01,
-    ) -> Tuple[torch.Tensor, dict]:
-        """
-        Compute ghost gradient loss component.
-        
-        Should be called during training to maintain feature diversity.
-        
-        Args:
-            x: Original input [batch, d_model]
-            x_recon: Reconstruction [batch, d_model]
-            indices: Active feature indices [batch, k]
-            dead_threshold: Threshold for dead feature detection
-            
-        Returns:
-            ghost_loss: Scalar loss tensor
-            stats: Dict with ghost gradient statistics
-        """
-        # Update tracker
-        self.dead_tracker.update(indices)
-        
-        # Get dead mask
-        dead_mask = self.dead_tracker.get_dead_mask(dead_threshold)
-        n_dead = dead_mask.sum().item()
-        
-        if n_dead == 0:
-            return torch.tensor(0.0, device=x.device), {"n_dead": 0}
-        
-        # Compute residual
-        residual = x - x_recon
-        
-        # Compute ghost grads
-        ghost_grads, dead_indices, _ = compute_ghost_grads(
-            residual, self.W_enc, dead_mask
-        )
-        
-        # Compute loss
-        loss = compute_ghost_loss(
-            ghost_grads, dead_indices,
-            self.config.n_features, self.ghost_coef
-        )
-        
-        stats = {
-            "n_dead": n_dead,
-            "dead_ratio": n_dead / self.config.n_features,
-            "ghost_grad_norm": ghost_grads.norm().item(),
-        }
-        
-        return loss, stats

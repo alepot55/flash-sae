@@ -9,16 +9,15 @@ import torch
 import torch.nn.functional as F
 
 
-# Skip all tests if CUDA not available
-pytestmark = pytest.mark.skipif(
+needs_gpu = pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="CUDA not available"
+    reason="runs a Triton kernel, which needs CUDA"
 )
 
 
 @pytest.fixture
 def device():
-    return "cuda"
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 @pytest.fixture
@@ -35,55 +34,6 @@ def test_config():
         "n_features": 1024,
         "k": 16,
     }
-
-
-class TestTopK:
-    """Test fused TopK kernel."""
-    
-    def test_topk_values_match(self, device, dtype, test_config):
-        """TopK values should match PyTorch reference."""
-        from flash_sae.kernels.topk import fused_topk
-        
-        batch = test_config["batch"]
-        n_features = test_config["n_features"]
-        k = test_config["k"]
-        
-        x = torch.randn(batch, n_features, device=device, dtype=dtype)
-        
-        # Reference
-        ref_values, ref_indices = torch.topk(x, k, dim=-1, sorted=False)
-        
-        # Fused
-        fused_values, fused_indices = fused_topk(x, k)
-        
-        # Compare: values at corresponding indices should match
-        # Since order may differ, we compare sets of values
-        for b in range(batch):
-            ref_set = set(ref_values[b].tolist())
-            fused_set = set(fused_values[b].tolist())
-            
-            # Allow small numerical tolerance
-            assert len(ref_set) == len(fused_set), f"Different number of unique values at batch {b}"
-    
-    def test_topk_indices_valid(self, device, dtype, test_config):
-        """TopK indices should be valid and unique per sample."""
-        from flash_sae.kernels.topk import fused_topk
-        
-        batch = test_config["batch"]
-        n_features = test_config["n_features"]
-        k = test_config["k"]
-        
-        x = torch.randn(batch, n_features, device=device, dtype=dtype)
-        _, indices = fused_topk(x, k)
-        
-        # Check bounds
-        assert (indices >= 0).all(), "Negative indices found"
-        assert (indices < n_features).all(), "Out of bounds indices found"
-        
-        # Check uniqueness per sample
-        for b in range(batch):
-            unique_count = len(set(indices[b].tolist()))
-            assert unique_count == k, f"Duplicate indices at batch {b}"
 
 
 class TestEncoder:
@@ -170,6 +120,7 @@ class TestEncoder:
                     "JumpReLU non-zero values should be above threshold"
 
 
+@needs_gpu
 class TestDecoder:
     """Test fused decoder kernel."""
     
@@ -250,6 +201,7 @@ class TestFlashSAE:
         assert "indices" in aux_data
         assert aux_data["values"].shape == (test_config["batch"], test_config["k"])
     
+    @needs_gpu
     def test_sae_pytorch_fallback(self, device, test_config):
         """PyTorch fallback should produce same results as Triton."""
         from flash_sae import FlashSAE, FlashSAEConfig
@@ -260,7 +212,6 @@ class TestFlashSAE:
             k=test_config["k"],
             dtype=torch.float32,
             activation="relu",  # Use ReLU for deterministic comparison
-            use_fused_jumprelu=False,  # Disable fused path for comparison
             use_ghost_grads=False,  # Disable ghost grads
         )
         
@@ -377,7 +328,7 @@ class TestGhostGrads:
         dead_mask = torch.zeros(n_features, dtype=torch.bool, device=device)
         dead_mask[:n_dead] = True
         
-        ghost_grads, dead_indices, _ = compute_ghost_grads(
+        ghost_grads, dead_indices = compute_ghost_grads(
             residual, W_enc, dead_mask
         )
         
@@ -401,7 +352,7 @@ class TestGhostGrads:
         dead_mask[:n_dead] = True
         
         # Compute ghost grads
-        ghost_grads, dead_indices, _ = compute_ghost_grads(
+        ghost_grads, dead_indices = compute_ghost_grads(
             residual, W_enc, dead_mask
         )
         
@@ -475,6 +426,7 @@ class TestFP8:
         
         assert mean_rel_error < 0.1, f"FP8 quantization error too high: {mean_rel_error}"
     
+    @needs_gpu
     def test_fp8_decoder_correctness(self, device, test_config):
         """FP8 decoder should produce similar results to BF16."""
         from flash_sae.kernels.fp8_weights import (

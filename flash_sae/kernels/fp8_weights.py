@@ -29,6 +29,8 @@ import torch
 import triton
 import triton.language as tl
 from typing import Tuple, Optional, Union
+
+from flash_sae.kernels.decoder import fused_decoder_backward
 from dataclasses import dataclass
 
 
@@ -222,7 +224,6 @@ def fused_decoder_forward_fp8(
     
     batch_size, k = values.shape
     n_features, d_model = W_dec_fp8.shape
-    device = values.device
     dtype = values.dtype
     
     # Gather FP8 weight rows for active indices
@@ -245,6 +246,35 @@ def fused_decoder_forward_fp8(
     x_recon = (values.unsqueeze(-1) * W_gathered).sum(dim=1) + b_dec
     
     return x_recon
+
+
+class _FP8DecoderFunction(torch.autograd.Function):
+    """Decode from the FP8 copy, and give the gradient to the weights it was made from."""
+
+    @staticmethod
+    def forward(ctx, values, indices, W_dec, W_dec_fp8, W_dec_scale, b_dec):
+        ctx.save_for_backward(values, indices, W_dec)
+        return fused_decoder_forward_fp8(values, indices, W_dec_fp8, W_dec_scale, b_dec)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        values, indices, W_dec = ctx.saved_tensors
+        grad_values, grad_W_dec, grad_b_dec = fused_decoder_backward(
+            grad_output, values, indices, W_dec
+        )
+        return grad_values, None, grad_W_dec, None, None, grad_b_dec
+
+
+def fused_decoder_autograd_fp8(
+    values: torch.Tensor,
+    indices: torch.Tensor,
+    W_dec: torch.Tensor,
+    W_dec_fp8: torch.Tensor,
+    W_dec_scale: torch.Tensor,
+    b_dec: torch.Tensor,
+) -> torch.Tensor:
+    """FP8 decoder for training: the gradient passes straight through the rounding."""
+    return _FP8DecoderFunction.apply(values, indices, W_dec, W_dec_fp8, W_dec_scale, b_dec)
 
 
 # =============================================================================

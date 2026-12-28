@@ -54,7 +54,7 @@ test: add ghost gradient unit tests
 ## Pull Request Process
 
 1. **Fork** the repository
-2. **Create** a feature branch from `main`
+2. **Create** a feature branch from `master`
 3. **Implement** changes with tests
 4. **Run** the full test suite locally
 5. **Submit** PR with clear description
