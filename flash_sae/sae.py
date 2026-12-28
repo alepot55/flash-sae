@@ -1,51 +1,37 @@
 """
-Flash-SAE: High-performance Sparse Autoencoder module.
+Flash-SAE: Sparse Autoencoder module.
 
 This module implements the Top-K SAE architecture from "Scaling Monosemanticity"
-with Triton-optimized kernels for H100/A100 GPUs.
+with a Triton decoder.
 
 Architecture:
     encoder: x -> topk(activation(x @ W_enc + b_enc), k)
     decoder: sparse_acts @ W_dec + b_dec
 
-Key optimizations:
-    1. Fused encoder kernel: matmul + activation + O(N) JumpReLU sparse path
-    2. Sparse decoder: only reads k rows of W_dec per sample
-    3. Ghost gradients: Dead latent recovery via masked sparse matmul
-    4. FP8 weights: Half memory bandwidth on H100/Hopper (optional)
-    5. Memory-efficient gradients: sparse backward passes
-
-Performance targets (d=4096, n=65536, k=64, batch=2048):
-    - Encoder: 2-3x speedup via JumpReLU O(N) path
-    - Decoder: 10-15x speedup via sparse kernel
-    - FP8: Additional 1.5-2x on Hopper architecture
+The decoder is a Triton kernel that reads only the k rows of W_dec a sample uses.
+The encoder is a PyTorch matrix product, with a backward pass over the active features.
 """
 
-from dataclasses import dataclass, field
-from typing import Optional, Tuple, Literal, Dict, Any
+from dataclasses import dataclass
+from typing import Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from flash_sae.kernels.encoder import (
-    fused_encoder_forward,
-    fused_encoder_backward,
     fused_encoder_autograd,
 )
 from flash_sae.kernels.decoder import (
-    fused_decoder_forward,
-    fused_decoder_backward,
     fused_decoder_autograd,
 )
 from flash_sae.kernels.ghost_grads import (
-    compute_ghost_grads,
     compute_ghost_loss,
     DeadLatentTracker,
 )
 from flash_sae.kernels.fp8_weights import (
     check_fp8_support,
-    fused_decoder_forward_fp8,
+    fused_decoder_autograd_fp8,
     FP8WeightManager,
     FP8QuantConfig,
 )
@@ -67,13 +53,10 @@ class FlashSAEConfig:
     
     # Activation
     activation: Literal["relu", "jumprelu"] = "jumprelu"
-    """Activation function: 'relu' or 'jumprelu' (recommended for SOTA)."""
+    """Activation function: 'relu' or 'jumprelu' ."""
     
     jump_threshold: float = 0.0
     """Threshold for JumpReLU activation. Set via training or calibration."""
-    
-    use_fused_jumprelu: bool = True
-    """Use O(N) fused JumpReLU path (vs O(N log k) TopK)."""
     
     # Initialization
     dec_init_norm: float = 0.08
@@ -87,17 +70,17 @@ class FlashSAEConfig:
     """Whether to normalize decoder columns to unit norm after each step."""
     
     # Ghost Gradients (Dead Latent Recovery)
-    use_ghost_grads: bool = True
+    use_ghost_grads: bool = False
     """Enable ghost gradient computation for dead latent recovery."""
     
     ghost_coef: float = 0.1
-    """Coefficient for ghost gradient loss term."""
+    """Weight of the ghost term, which is as large as the MSE."""
     
     dead_threshold: float = 0.01
     """EMA threshold below which a feature is considered dead."""
     
     ghost_window_size: int = 1000
-    """Window size (batches) for dead latent tracking."""
+    """Batches the moving average of the uses looks back on."""
     
     # FP8 Quantization (H100/Hopper optimization)
     use_fp8: bool = False
@@ -119,26 +102,12 @@ class FlashSAE(nn.Module):
     """
     Flash-SAE: Memory-optimized Sparse Autoencoder.
     
-    Implements Top-K SAE with fused Triton kernels for efficient training
-    and inference on H100/A100 GPUs.
-    
-    Features:
-        1. O(N) JumpReLU encoder (no sorting needed)
-        2. Sparse decoder (only reads k rows of W_dec)
-        3. Ghost gradients for dead latent recovery
-        4. FP8 weight support for 2x bandwidth reduction
-    
     Example:
         >>> config = FlashSAEConfig(d_model=4096, n_features=65536, k=64)
         >>> sae = FlashSAE(config).cuda()
         >>> x = torch.randn(2048, 4096, device='cuda', dtype=torch.bfloat16)
         >>> x_recon, aux_data = sae(x)
         >>> loss = sae.compute_loss(x, x_recon, aux_data)
-    
-    Memory Usage (d=4096, f=65536, k=64, batch=2048, bf16):
-        Weights: ~1GB (W_enc + W_dec + biases)
-        Forward: ~17MB intermediate (vs ~600MB for naive)
-        Backward: ~34MB gradient buffers (sparse)
     """
     
     def __init__(self, config: FlashSAEConfig):
@@ -229,8 +198,6 @@ class FlashSAE(nn.Module):
         """
         Encode input to sparse feature activations.
         
-        Uses O(N) JumpReLU path when available (no sorting needed).
-        
         Args:
             x: Input activations [batch, d_model]
             return_pre_topk: Return full pre-topk activations for aux loss
@@ -248,7 +215,6 @@ class FlashSAE(nn.Module):
                 activation=self.config.activation,
                 jump_threshold=self.config.jump_threshold,
                 return_pre_topk=return_pre_topk,
-                use_fused_jumprelu=self.config.use_fused_jumprelu,
             )
         else:
             return self._encode_pytorch(x, return_pre_topk)
@@ -316,7 +282,9 @@ class FlashSAE(nn.Module):
         """Decode using FP8 quantized weights."""
         # Get FP8 weights (cached)
         W_dec_fp8, scale = self._fp8_manager.quantize(self.W_dec.data)
-        return fused_decoder_forward_fp8(values, indices, W_dec_fp8, scale, self.b_dec)
+        return fused_decoder_autograd_fp8(
+            values, indices, self.W_dec, W_dec_fp8, scale, self.b_dec
+        )
     
     def _decode_pytorch(
         self,
@@ -409,7 +377,7 @@ class FlashSAE(nn.Module):
         if (include_ghost and self.config.use_ghost_grads and 
             self.dead_tracker is not None and aux_data is not None):
             ghost_loss, ghost_stats = self._compute_ghost_loss(
-                x, x_recon, aux_data['indices']
+                x, x_recon, aux_data['values'], aux_data['indices']
             )
         
         # L0 (for logging, not in loss)
@@ -437,11 +405,12 @@ class FlashSAE(nn.Module):
         self,
         x: torch.Tensor,
         x_recon: torch.Tensor,
+        values: torch.Tensor,
         indices: torch.Tensor,
     ) -> Tuple[torch.Tensor, dict]:
         """Compute ghost gradient loss for dead latent recovery."""
-        # Update dead tracker
-        self.dead_tracker.update(indices)
+        # A feature selected with value 0 was not used
+        self.dead_tracker.update(indices[values != 0])
         
         # Get dead mask
         dead_mask = self.dead_tracker.get_dead_mask(
@@ -452,18 +421,8 @@ class FlashSAE(nn.Module):
         if n_dead == 0:
             return torch.tensor(0.0, device=x.device), {"n_dead": 0, "dead_ratio": 0.0}
         
-        # Compute residual
-        residual = x - x_recon
-        
-        # Compute ghost grads
-        ghost_grads, dead_indices, _ = compute_ghost_grads(
-            residual, self.W_enc, dead_mask
-        )
-        
-        # Compute loss (encourage dead latents to activate on high-error samples)
-        loss = compute_ghost_loss(
-            ghost_grads, dead_indices,
-            self.config.n_features, self.config.ghost_coef
+        loss = self.config.ghost_coef * compute_ghost_loss(
+            x, x_recon, self.W_enc, self.b_enc, self.W_dec, dead_mask
         )
         
         stats = {
@@ -486,15 +445,9 @@ class FlashSAE(nn.Module):
         This prevents the encoder from learning to just invert the decoder,
         encouraging more interpretable features.
         """
-        # W_enc_orthogonal = W_enc - (W_enc @ W_dec^T) * W_dec
         # For each feature i: W_enc[:, i] -= (W_enc[:, i] @ W_dec[i]) * W_dec[i]
-        for i in range(self.config.n_features):
-            enc_col = self.W_enc.data[:, i]
-            dec_row = self.W_dec.data[i, :]
-            
-            # Projection of enc onto dec
-            proj = (enc_col @ dec_row) * dec_row
-            self.W_enc.data[:, i] -= proj
+        W_dec_T = self.W_dec.data.T
+        self.W_enc.data -= (self.W_enc.data * W_dec_T).sum(dim=0) * W_dec_T
     
     def get_feature_activations(
         self,
@@ -544,7 +497,7 @@ class FlashSAE(nn.Module):
 
 class FlashSAETrainer:
     """
-    Training wrapper for Flash-SAE with SOTA optimizations.
+    Training wrapper for Flash-SAE.
     
     Features:
         - AdamW optimizer with configurable learning rate
@@ -583,12 +536,12 @@ class FlashSAETrainer:
     def get_lr_multiplier(self) -> float:
         """Compute learning rate multiplier for warmup."""
         if self.step < self.warmup_steps:
-            return self.step / self.warmup_steps
+            return (self.step + 1) / self.warmup_steps
         return 1.0
     
     def train_step(self, x: torch.Tensor) -> dict:
         """
-        Single training step with all SOTA optimizations.
+        Single training step.
         
         Args:
             x: Input batch [batch, d_model]

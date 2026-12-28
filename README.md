@@ -36,7 +36,6 @@ config = FlashSAEConfig(
     n_features=24576,  # list length
     k=32,  # features per token
     activation="relu",
-    use_ghost_grads=False,
     dtype=torch.float32,
 )
 sae = FlashSAE(config).to(device)
@@ -66,12 +65,11 @@ For each token the [kernel](flash_sae/kernels/decoder.py), the function that run
 
 ## Train it
 
-Train with the kernel off ([Limits](#limits) says why), then switch it on. This continues the example above:
+This continues the example above:
 
 ```python
 from flash_sae import FlashSAETrainer
 
-sae.config.use_triton = False
 trainer = FlashSAETrainer(sae, lr=1e-4)
 for step in range(10):
     # your activations here
@@ -79,7 +77,6 @@ for step in range(10):
     losses = trainer.train_step(x)
 # error, and features per token
 print(losses["mse"], losses["l0"])
-sae.config.use_triton = True
 ```
 
 The trainer uses the AdamW optimizer with a linear warm-up of 1,000 steps (`warmup_steps`), clips the gradient at 1.0 and brings each row of the decoder back to length 1 after every step.
@@ -89,13 +86,13 @@ The trainer uses the AdamW optimizer with a linear warm-up of 1,000 steps (`warm
 <br>
 
 ```bash
-pip install matplotlib tqdm datasets "transformers<5" "huggingface_hub<1"
-python examples/train_gpt2_demo.py --no-ghost-grads
+pip install matplotlib tqdm datasets transformers
+python examples/train_gpt2_demo.py
 ```
 
-The script reads the output of layer 6 of GPT-2, counted from 0, trains 24,576 features for 2,000 steps and saves a plot of the losses in `outputs/`. It also runs without a GPU. With one it trains through the kernel, and the Python loop under [Limits](#limits) takes 2,048 rounds a step. GPT-2 runs once, on the first 16,384 tokens of WikiText-2, and every step draws its batch from the same 10,000 activations. For a real training feed `train_step` with more text.
+The script reads the output of layer 6 of GPT-2, counted from 0, trains 24,576 features for 2,000 steps and saves a plot of the losses in `outputs/`. It also runs without a GPU. With one it trains through the kernel. GPT-2 runs once, on the first 16,384 tokens of WikiText-2, and every step draws its batch from the same 10,000 activations. For a real training feed `train_step` with more text.
 
-The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, `--lr`, `--log-every` and `--output-dir`. With `huggingface_hub` 1 or later the script stops, because it asks for the dataset by its old name, `wikitext`.
+The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, `--lr`, `--log-every`, `--ghost-grads` and `--output-dir`.
 
 </details>
 
@@ -103,10 +100,9 @@ The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, 
 
 - **The comparison is with a dense decoder.** PyTorch's `embedding_bag` gives the same result and also skips the zeros. That path is not measured here.
 - **The times come from one card, an RTX 4070.** They are written in [generate_figures.py](scripts/generate_figures.py), and the raw output of the benchmark is not in the repository. Each total equals the encoder plus the decoder to the decimal, so read it as a sum.
-- **The kernel is for the forward pass.** Its backward pass, which training needs, is a Python loop: 65,536 rounds for 1,024 tokens with 64 features each. With `use_triton=True` the penalty `l1_coef` has no effect on the gradient.
-- **Ghost gradients are on by default: switch them off.** They are a term of the loss that should revive the features no token uses. Here the term rewards a larger error, and on a GPU it has no gradient once 32 features are dead.
-- **Use `relu`.** `jumprelu` drops the features below a threshold. With a threshold above 0, `encode` on a GPU returns 0 for every index when all tokens have at least `k` features above it.
-- **8-bit weights (FP8) have no measured speed.** `use_fp8=True` keeps an 8-bit copy next to the decoder weights and decodes from it in PyTorch. The decoder weights then get no gradient.
+- **The kernel is for the forward pass.** The backward pass is written in PyTorch and touches only the features in use. The tests compare it with the automatic gradients of PyTorch on a CPU. Its speed was not measured.
+- **Ghost gradients are off by default, and their effect was not measured.** They are a term of the loss for the features no token uses, which would get no gradient otherwise. `use_ghost_grads=True` adds it.
+- **8-bit weights (FP8) have no measured speed.** `use_fp8=True` keeps an 8-bit copy next to the decoder weights and decodes from it in PyTorch. In training the gradient goes to the weights the copy is made from, as if there were no rounding.
 - **In bfloat16 the kernel rounds at each of the 64 additions.** The tests compare it with the dense result only in 32-bit numbers.
 
 ## Reference
@@ -120,16 +116,15 @@ The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, 
 - `k=64`: features kept for each token
 - `activation="jumprelu"`: `"relu"` or `"jumprelu"`. The same thing while the threshold is 0
 - `jump_threshold=0.0`: `jumprelu` sets what is not above it to 0
-- `use_fused_jumprelu=True`: on a GPU with a threshold above 0, selects with a Triton kernel. See Limits
 - `dtype=torch.bfloat16`: precision of the weights. The input must have the same
 - `use_triton=True`: uses the kernels when the input is on a GPU
 - `normalize_decoder=True`: keeps each row of the decoder at length 1
 - `dec_init_norm=0.08`: spread of the first decoder weights, when `normalize_decoder` is off
-- `l1_coef=0.0`: weight of a penalty on large feature values (L1). On a GPU it needs `use_triton=False`
-- `use_ghost_grads=True`: adds the ghost term to the loss. See Limits
-- `ghost_coef=0.1`: weight of the ghost term
+- `l1_coef=0.0`: weight of a penalty on large feature values (L1)
+- `use_ghost_grads=False`: adds the ghost term to the loss. See Limits
+- `ghost_coef=0.1`: weight of the ghost term, which is as large as the error before this weight
 - `dead_threshold=0.01`: a feature is dead when the moving average of its uses in a batch is below this. Counted from the 100th batch
-- `ghost_window_size=1000`: has no effect
+- `ghost_window_size=1000`: how many batches that average looks back on
 - `use_fp8=False`: decodes from an 8-bit copy of the weights on a GPU. See Limits
 - `fp8_config=None`: `FP8QuantConfig`, from `flash_sae.kernels.fp8_weights`
 
@@ -153,8 +148,8 @@ In `flash_sae`:
 
 - `fused_decoder_forward(values, indices, W_dec, b_dec)`: the decoder kernel alone, for your own weights
 - `fused_encoder_forward(x, W_enc, b_enc, k)`: the encoder alone
-- `compute_ghost_grads`, `compute_ghost_loss`, `DeadLatentTracker`: the parts of the ghost term
-- `fused_topk(x, k)`: a selection kernel the library does not use. It does not compile with Triton 3.9, and fails above 4,096 features
+- `compute_ghost_loss`, `DeadLatentTracker`: the parts of the ghost term
+- `compute_ghost_grads(residual, W_enc, dead_mask)`: a kernel that multiplies by the columns of the unused features only. The loss does not use it
 
 `flash_sae.kernels` also has the 8-bit functions. `convert_sae_to_fp8(sae, path)` saves the weights in FP8. `estimate_fp8_speedup` is a formula, with no measurement behind it.
 
@@ -169,7 +164,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The 19 tests need a CUDA GPU. Without one `pytest` skips them all. `benchmark.py` also has `--ghost`, `--fp8` and `--all`, and `--d-model`, `--n-features` and `--k` for other sizes. [draw.py](.github/readme/draw.py) draws the figures of this page. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Of the 35 tests, 30 run without a GPU: they check the gradients, the training, and that both kernels compile. The other 5 run a kernel or 8-bit weights and need CUDA. `benchmark.py` also has `--ghost`, `--fp8` and `--all`, and `--d-model`, `--n-features` and `--k` for other sizes. [draw.py](.github/readme/draw.py) draws the figures of this page. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 </details>
 

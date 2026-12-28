@@ -1,10 +1,9 @@
-"""Flash-SAE: High-performance Triton kernels for Sparse Autoencoders."""
+"""Flash-SAE: A sparse autoencoder with a Triton decoder."""
 
 from flash_sae.sae import FlashSAE, FlashSAEConfig, FlashSAETrainer
 from flash_sae.kernels import (
     fused_encoder_forward,
     fused_decoder_forward,
-    fused_topk,
     compute_ghost_grads,
     compute_ghost_loss,
     DeadLatentTracker,
@@ -17,7 +16,6 @@ __all__ = [
     "FlashSAETrainer",
     "fused_encoder_forward",
     "fused_decoder_forward",
-    "fused_topk",
     "compute_ghost_grads",
     "compute_ghost_loss",
     "DeadLatentTracker",

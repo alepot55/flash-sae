@@ -206,30 +206,23 @@ def fused_decoder_backward(
         grad_W_dec: Gradient w.r.t. decoder weights [n_features, d_model]
         grad_b_dec: Gradient w.r.t. decoder bias [d_model]
     """
-    batch_size, d_model = grad_output.shape
     k = values.shape[1]
-    n_features = W_dec.shape[0]
     
     # grad_b_dec = sum(grad_output, dim=0)
     grad_b_dec = grad_output.sum(dim=0)
     
-    # grad_values[b, i] = grad_output[b] @ W_dec[indices[b, i]]
-    # Vectorized: gather W_dec rows, then batch dot product
-    flat_indices = indices.reshape(-1)
-    W_gathered = W_dec[flat_indices].reshape(batch_size, k, d_model)
-    
-    # [batch, k] = sum([batch, 1, d_model] * [batch, k, d_model], dim=-1)
-    grad_values = (grad_output.unsqueeze(1) * W_gathered).sum(dim=-1)
-    
-    # grad_W_dec: scatter-add values * grad_output to appropriate rows
+    grad_values = torch.empty_like(values)
     grad_W_dec = torch.zeros_like(W_dec)
-    
-    # For each sample, for each active feature
-    for b in range(batch_size):
-        for i in range(k):
-            idx = indices[b, i].item()
-            grad_W_dec[idx] += values[b, i] * grad_output[b]
-    
+
+    # One active feature of every sample at a time: gathering all k rows together
+    # would take [batch, k, d_model].
+    for i in range(k):
+        idx = indices[:, i]
+        # grad_values[b, i] = grad_output[b] @ W_dec[indices[b, i]]
+        grad_values[:, i] = (grad_output * W_dec[idx]).sum(dim=-1)
+        # Samples that share a feature add up in its row
+        grad_W_dec.index_add_(0, idx, values[:, i : i + 1] * grad_output)
+
     return grad_values, grad_W_dec, grad_b_dec
 
 

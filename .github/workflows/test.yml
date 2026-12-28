@@ -1,0 +1,29 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.10", triton: "3.5.*" }
+          - { python: "3.12", triton: "3.9.*" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # PyTorch without CUDA: the tests that need a GPU are skipped.
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install "triton==${{ matrix.triton }}" pytest -e .
+      - run: pytest -q -rs

@@ -60,7 +60,7 @@ class TrainingConfig:
     jump_threshold: float = 0.001  # Lower threshold if using jumprelu
     
     # Ghost gradient settings (the key feature we're validating)
-    use_ghost_grads: bool = True
+    use_ghost_grads: bool = False
     ghost_coef: float = 0.1
     dead_threshold: float = 0.001  # Lower threshold for large expansion factor
     ghost_window_size: int = 500
@@ -72,7 +72,7 @@ class TrainingConfig:
     log_every: int = 50
     
     # Data settings
-    dataset_name: str = "wikitext"
+    dataset_name: str = "Salesforce/wikitext"
     dataset_config: str = "wikitext-2-v1"
     max_seq_len: int = 256
     shuffle_buffer_size: int = 10000
@@ -623,8 +623,8 @@ def main():
         help="Learning rate (default: 1e-4)"
     )
     parser.add_argument(
-        "--no-ghost-grads", action="store_true",
-        help="Disable Ghost Gradients"
+        "--ghost-grads", action="store_true",
+        help="Add the ghost term, which revives unused features"
     )
     parser.add_argument(
         "--log-every", type=int, default=50,
@@ -644,7 +644,7 @@ def main():
         expansion_factor=args.expansion,
         k=args.k,
         learning_rate=args.lr,
-        use_ghost_grads=not args.no_ghost_grads,
+        use_ghost_grads=args.ghost_grads,
         log_every=args.log_every,
         output_dir=Path(args.output_dir),
     )
