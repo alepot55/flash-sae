@@ -17,6 +17,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.4",
+    "numpy",  # safetensors writes tensors through it, without asking for it
     "safetensors>=0.4",
     "triton>=3.5; sys_platform == 'linux'",
 ]
