@@ -1,192 +1,95 @@
 # Flash-SAE
 
-A sparse autoencoder for PyTorch. Its decoder runs on an NVIDIA GPU, is written in [Triton](https://triton-lang.org/), and reads only the features in use.
+Trains TopK, BatchTopK and Matryoshka sparse autoencoders in PyTorch, on one NVIDIA GPU. A single kernel, written in [Triton](https://triton-lang.org/), computes the gradient of each feature and applies Adam to it, so the gradient is never stored.
 
-<p><picture>
-  <source media="(min-width: 1100px) and (prefers-color-scheme: dark)" srcset=".github/readme/features-wide-dark.svg">
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/features-narrow-dark.svg">
-  <source media="(min-width: 1100px)" srcset=".github/readme/features-wide-light.svg">
-  <img src=".github/readme/features-narrow-light.svg" width="100%" alt="A grey field that stands for 65,536 features, with 64 green squares for those that one token uses. Below it, the time of the decoder: 18.0 milliseconds in PyTorch on all 65,536, and 1.3 in Flash-SAE on the 64 in use.">
-</picture></p>
+Inside a language model each token is hundreds or thousands of numbers, its activations. A sparse autoencoder describes them with a few patterns, called features, from a list of tens of thousands, so that people can study the model.
 
-Inside a language model each token is hundreds or thousands of numbers, its activations. A sparse autoencoder describes them with a few patterns, called features, from a long list, so that people can study the model. The grey field is a list of 65,536. The green squares stand for the 64 that one token uses, drawn larger to be seen. Their places are an example. The bars are the time of the decoder alone, the step from the features back to the activations, on an RTX 4070 with 1,024 tokens at a time.
+> The kernels compile and give the right results in an interpreter on a CPU. This version has not run on a GPU yet, so this page has no times.
 
 ## Try it
 
-It needs Python 3.10 or later and Linux, the only system Triton has packages for. `pip` installs PyTorch and Triton.
+It needs Python 3.10 or later. Without an NVIDIA GPU, or outside Linux, the same step runs in PyTorch.
 
 ```bash
-git clone https://github.com/alepot55/flash-sae
-cd flash-sae
-pip install -e .
-python benchmarks/benchmark.py --batch 1024
+pip install git+https://github.com/alepot55/flash-sae
 ```
-
-The benchmark needs an NVIDIA GPU. It times the encoder and the decoder, each next to the same step in plain PyTorch. Add `--full` to time the two in one run.
-
-The library also runs without a GPU, all in PyTorch:
 
 ```python
 import torch
-from flash_sae import FlashSAE, FlashSAEConfig
+from flash_sae import SAE, Trainer
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-config = FlashSAEConfig(
-    d_model=768,  # model width
-    n_features=24576,  # list length
-    k=32,  # features per token
-    activation="relu",
-    dtype=torch.float32,
-)
-sae = FlashSAE(config).to(device)
+sae = SAE(d_model=768, n_features=24576, k=32, variant="batchtopk").to(device)
+trainer = Trainer(sae)
 
-# 1,024 tokens, 768 numbers each
-x = torch.randn(1024, 768).to(device)
-# the 32 features each one uses
-values, indices, _ = sae.encode(x)
-# and back to 768 numbers
-x_hat = sae.decode(values, indices)
+for _ in range(10):
+    # your activations here: 4,096 tokens, 768 numbers each
+    x = torch.randn(4096, 768, device=device)
+    stats = trainer.step(x)
+print(stats["mse"].item())
+
+sae.save("my-sae")
 ```
 
-## Encoder and decoder together
+`groups=(1024, 3072, 20480)` makes a Matryoshka SAE: the first 1,024 features have to rebuild the input by themselves, then the first 4,096, then all.
 
-<p><picture>
-  <source media="(min-width: 1100px) and (prefers-color-scheme: dark)" srcset=".github/readme/forward-wide-dark.svg">
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/forward-narrow-dark.svg">
-  <source media="(min-width: 1100px)" srcset=".github/readme/forward-wide-light.svg">
-  <img src=".github/readme/forward-narrow-light.svg" width="100%" alt="Encoder and decoder together. PyTorch: 22.9 milliseconds for the encoder and 18.0 for the decoder, 40.9 in all. Flash-SAE: 21.7 for the encoder and 1.3 for the decoder, 23.0 in all.">
-</picture></p>
+## What a step does
 
-The decoder alone is 13.6 times as fast (from the times before rounding), and the two together 1.78 times. These are forward passes for a model 4,096 numbers wide, in 16-bit numbers (bfloat16).
+A token uses `k` features of `n_features`, 32 of 24,576 above. A dense step multiplies by all of them, stores two gradients as large as the weights, and then reads weights, gradients and the averages of Adam again to clip, update and normalize.
 
-The encoder has to compute all 65,536 features to find the 64 largest. It is a PyTorch matrix product in both rows, and takes 94 percent of the 23.0 ms.
+| | A dense step | This one |
+| --- | --- | --- |
+| Encoder | matrix product | the same matrix product |
+| Largest activations | `torch.topk` on all | a sample sets a threshold, one pass keeps what is above it, `torch.topk` on those |
+| Decoder and error | matrix product | adds up the rows in use |
+| Gradient of the weights | two matrix products, stored | only from the tokens that use the feature, not stored |
+| Clipping, Adam, unit norm | a pass over all the weights for each | in the kernel that computes the gradient |
 
-For each token the [kernel](flash_sae/kernels/decoder.py), the function that runs on the GPU, loads 64 rows of the decoder matrix, multiplies each by its value and adds them up. The dense decoder does this with all 65,536 rows, and first fills a table of 1,024 by 65,536 numbers, 134 MB. The encoder fills such a table in both versions.
+The selection is exact: when the threshold is wrong, which a count shows, `torch.topk` runs on everything.
 
-## Train it
+## The same weights as dictionary_learning
 
-This continues the example above:
+The recipe is that of [Gao et al. 2024](https://arxiv.org/abs/2406.04093), with the auxiliary loss for the features that no token uses. In 32 bits a step gives the same weights, up to rounding, as `TopKTrainer`, `BatchTopKTrainer` and `MatryoshkaBatchTopKTrainer` of [dictionary_learning](https://github.com/saprmarks/dictionary_learning). [A test](tests/test_rivals.py) trains both side by side and compares every weight after every step.
 
-```python
-from flash_sae import FlashSAETrainer
+On a GPU the matrix products and the gradient use bfloat16, and the weights stay in 32 bits. `Trainer(sae, dtype=torch.float32)` turns that off.
 
-trainer = FlashSAETrainer(sae, lr=1e-4)
-for step in range(10):
-    # your activations here
-    x = torch.randn(1024, 768).to(device)
-    losses = trainer.train_step(x)
-# error, and features per token
-print(losses["mse"], losses["l0"])
-```
+## Use it elsewhere
 
-The trainer uses the AdamW optimizer with a linear warm-up of 1,000 steps (`warmup_steps`), clips the gradient at 1.0 and brings each row of the decoder back to length 1 after every step.
+`sae.save_for_sae_lens("folder")` writes files that `SAE.load_from_disk` of [SAELens](https://github.com/decoderesearch/SAELens) reads. A BatchTopK or Matryoshka SAE goes out as JumpReLU, with the threshold found in training.
 
-<details>
-<summary>Train on the activations of GPT-2</summary>
-<br>
+## Compare the libraries
 
 ```bash
-pip install matplotlib tqdm datasets transformers
-python examples/train_gpt2_demo.py
+pip install sae-lens eai-sparsify einops
+pip install --no-deps git+https://github.com/saprmarks/dictionary_learning
+python benchmarks/step.py --out step.jsonl
+python benchmarks/quality.py --variant batchtopk --out quality.jsonl
 ```
 
-The script reads the output of layer 6 of GPT-2, counted from 0, trains 24,576 features for 2,000 steps and saves a plot of the losses in `outputs/`. It also runs without a GPU. With one it trains through the kernel. GPT-2 runs once, on the first 16,384 tokens of WikiText-2, and every step draws its batch from the same 10,000 activations. For a real training feed `train_step` with more text.
-
-The options are `--num-steps`, `--batch-size`, `--layer`, `--expansion`, `--k`, `--lr`, `--log-every`, `--ghost-grads` and `--output-dir`.
-
-</details>
+`step.py` times one training step of dictionary_learning, SAELens, [sparsify](https://github.com/EleutherAI/sparsify) and Flash-SAE, each through its own code. `quality.py` trains one SAE with each on the same activations of Qwen3 1.7B, and writes error and time. `modal_run.py` runs either on a rented GPU.
 
 ## Limits
 
-- **The comparison is with a dense decoder.** PyTorch's `embedding_bag` gives the same result and also skips the zeros. That path is not measured here.
-- **The times come from one card, an RTX 4070.** They are written in [generate_figures.py](scripts/generate_figures.py), and the raw output of the benchmark is not in the repository. Each total equals the encoder plus the decoder to the decimal, so read it as a sum.
-- **The kernel is for the forward pass.** The backward pass is written in PyTorch and touches only the features in use. The tests compare it with the automatic gradients of PyTorch on a CPU. Its speed was not measured.
-- **Ghost gradients are off by default, and their effect was not measured.** They are a term of the loss for the features no token uses, which would get no gradient otherwise. `use_ghost_grads=True` adds it.
-- **8-bit weights (FP8) have no measured speed.** `use_fp8=True` keeps an 8-bit copy next to the decoder weights and decodes from it in PyTorch. In training the gradient goes to the weights the copy is made from, as if there were no rounding.
-- **In bfloat16 the kernel rounds at each of the 64 additions.** The tests compare it with the dense result only in 32-bit numbers.
+- **One GPU.** Nothing splits the features or the tokens over several.
+- **It takes activations, not a language model.** `benchmarks/quality.py` has a short class that collects them.
+- **Adam still visits every feature**, because its momentum moves also the ones a batch does not use. `lazy_adam=True` skips those, as `torch.optim.SparseAdam` does. The result is not the same.
+- **Only TopK and BatchTopK**, alone or with Matryoshka groups. JumpReLU and L1 training are not here.
 
-## Reference
-
-<details>
-<summary>Every option of <code>FlashSAEConfig</code></summary>
-<br>
-
-- `d_model=4096`: width of the language model
-- `n_features=65536`: length of the list of features
-- `k=64`: features kept for each token
-- `activation="jumprelu"`: `"relu"` or `"jumprelu"`. The same thing while the threshold is 0
-- `jump_threshold=0.0`: `jumprelu` sets what is not above it to 0
-- `dtype=torch.bfloat16`: precision of the weights. The input must have the same
-- `use_triton=True`: uses the kernels when the input is on a GPU
-- `normalize_decoder=True`: keeps each row of the decoder at length 1
-- `dec_init_norm=0.08`: spread of the first decoder weights, when `normalize_decoder` is off
-- `l1_coef=0.0`: weight of a penalty on large feature values (L1)
-- `use_ghost_grads=False`: adds the ghost term to the loss. See Limits
-- `ghost_coef=0.1`: weight of the ghost term, which is as large as the error before this weight
-- `dead_threshold=0.01`: a feature is dead when the moving average of its uses in a batch is below this. Counted from the 100th batch
-- `ghost_window_size=1000`: how many batches that average looks back on
-- `use_fp8=False`: decodes from an 8-bit copy of the weights on a GPU. See Limits
-- `fp8_config=None`: `FP8QuantConfig`, from `flash_sae.kernels.fp8_weights`
-
-</details>
-
-<details>
-<summary>Methods and functions</summary>
-<br>
-
-On a `FlashSAE`:
-
-- `encode(x)`: values and indices of the `k` features. With `return_pre_topk=True` also the values of all features before the selection
-- `decode(values, indices)`: the activations rebuilt from them
-- `sae(x)`: both steps. Returns the rebuilt activations and a dictionary with `values`, `indices` and `pre_topk`
-- `compute_loss(x, x_hat, aux)`: the loss to train on, and its parts: `mse`, `l1`, `ghost`, `l0` (features used per token), `n_dead`, `dead_ratio`
-- `reconstruct_from_features(indices)`: what a set of features stands for, each with value 1 unless you pass `feature_values`
-- `normalize_decoder_()`: brings each row of the decoder to length 1
-- `remove_parallel_component_()`: removes from each encoder column its part along the decoder row of the same feature
-
-In `flash_sae`:
-
-- `fused_decoder_forward(values, indices, W_dec, b_dec)`: the decoder kernel alone, for your own weights
-- `fused_encoder_forward(x, W_enc, b_enc, k)`: the encoder alone
-- `compute_ghost_loss`, `DeadLatentTracker`: the parts of the ghost term
-- `compute_ghost_grads(residual, W_enc, dead_mask)`: a kernel that multiplies by the columns of the unused features only. The loss does not use it
-
-`flash_sae.kernels` also has the 8-bit functions. `convert_sae_to_fp8(sae, path)` saves the weights in FP8. `estimate_fp8_speedup` is a formula, with no measurement behind it.
-
-</details>
-
-<details>
-<summary>Work on the code</summary>
-<br>
+## Work on the code
 
 ```bash
 pip install -e ".[dev]"
 pytest
 ```
 
-Of the 35 tests, 30 run without a GPU: they check the gradients, the training, and that both kernels compile. The other 5 run a kernel or 8-bit weights and need CUDA. `benchmark.py` also has `--ghost`, `--fp8` and `--all`, and `--d-model`, `--n-features` and `--k` for other sizes. [draw.py](.github/readme/draw.py) draws the figures of this page. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The tests run every kernel program by program in [a small interpreter](tests/interpreter.py) on the CPU, compare the step with dense matrices and autograd, and compile the kernels. With a GPU they run there too.
 
-</details>
+## Papers behind it
 
-<details>
-<summary>Cite it, and the papers behind it</summary>
-<br>
-
-```bibtex
-@software{flash_sae,
-  title = {Flash-SAE: Triton Kernels for Sparse Autoencoders},
-  author = {Alessandro Potenza},
-  year = {2026},
-  url = {https://github.com/alepot55/flash-sae},
-}
-```
-
-- Sparse autoencoders on language models: [Bricken et al. 2023](https://transformer-circuits.pub/2023/monosemantic-features/index.html), [Templeton et al. 2024](https://transformer-circuits.pub/2024/scaling-monosemanticity/index.html)
-- Keeping the `k` largest features: [Gao et al. 2024](https://arxiv.org/abs/2406.04093)
-- JumpReLU: [Rajamanoharan et al. 2024](https://arxiv.org/abs/2407.14435)
-- Ghost gradients: [Jermyn and Templeton 2024](https://transformer-circuits.pub/2024/jan-update/index.html)
+- TopK and the auxiliary loss: [Gao et al. 2024](https://arxiv.org/abs/2406.04093)
+- BatchTopK: [Bussmann et al. 2024](https://arxiv.org/abs/2412.06410)
+- Matryoshka: [Bussmann et al. 2025](https://arxiv.org/abs/2503.17547)
+- Selection by a sampled threshold: [Dziarmaga et al. 2026](https://arxiv.org/abs/2608.12573)
 - Triton: [Tillet et al. 2019](https://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf)
-
-</details>
 
 [MIT licence](LICENSE). Written by [Alessandro Potenza](https://alepot55.github.io/alepot55/projects/flash-sae/).
