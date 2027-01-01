@@ -19,11 +19,14 @@ def test_same_weights_as_dictionary_learning(device, variant):
     options = dict(warmup_steps=3, lr=1e-2, threshold_start_step=4)
     theirs = DictionaryLearning(**size, low=False, **options).trainer
     theirs.dead_feature_threshold = 80
+    # Adam divides by the size of the gradient: where almost all of it cancels, what is left is
+    # rounding, and with the usual 1e-8 it would move the weight as much as a real gradient
+    theirs.optimizer.param_groups[0]["eps"] = 1e-5
     # It averages the errors of the groups after it has weighted them: 1 / groups, twice
     weights = [1 / 9] * 3 if groups else None
     mine = FlashSAE(
         **size, low=False, warmup_steps=3, lr=1e-2, threshold_start=4, dead_after=80,
-        group_weights=weights,
+        group_weights=weights, eps=1e-5,
     ).trainer  # fmt: skip
 
     def pairs():

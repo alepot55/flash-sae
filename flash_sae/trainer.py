@@ -23,7 +23,8 @@ class Trainer:
                         down to 0 from step `decay_start`, if there is one.
     lr                  2e-4 / sqrt(n_features / 16384) unless given.
     dtype               precision of the matrix products and of what the kernels gather. The
-                        weights and Adam are always in 32 bits. bfloat16 on a GPU, else float32.
+                        weights and Adam are always in 32 bits. bfloat16 on a GPU that has it,
+                        else float32.
     clip_grad_norm      None does not clip.
     group_weights       weight of the error of each Matryoshka prefix. All the same by default,
                         with sum 1.
@@ -67,7 +68,10 @@ class Trainer:
 
         device = sae.W_dec.device
         if dtype is None:
-            dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+            native = device.type == "cuda" and torch.cuda.is_bf16_supported(
+                including_emulation=False
+            )
+            dtype = torch.bfloat16 if native else torch.float32
         self.dtype = dtype
         sizes = torch.tensor(sae.groups, device=device)
         self.group_start = sizes.cumsum(0) - sizes

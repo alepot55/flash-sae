@@ -30,7 +30,7 @@ def test_sparse_and_dense_agree(device):
 def test_after_training_a_token_does_not_depend_on_the_others(device):
     sae, _, x = trained(device, variant="batchtopk")
     torch.testing.assert_close(sae.encode(x)[:1], sae.encode(x[:1]))
-    assert (sae.encode(x) > 0).sum(1).float().mean() == pytest.approx(K, abs=1.5)
+    assert (sae.encode(x) > 0).sum(1).float().mean().item() == pytest.approx(K, abs=1.5)
 
 
 @pytest.mark.parametrize("options", [dict(), dict(variant="batchtopk", groups=(10, 30))])
