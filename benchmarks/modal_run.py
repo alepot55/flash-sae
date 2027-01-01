@@ -16,6 +16,7 @@ image = (
     .pip_install("torch==2.16.0", "triton==3.9.0", "safetensors", "pytest", "einops")
     .pip_install("sae-lens==6.61.5", "eai-sparsify==1.3.5")
     .run_commands(f"pip install --no-deps {DICTIONARY_LEARNING}")
+    .pip_install("zstandard")
     .add_local_dir(ROOT, "/code", ignore=[".git", "**/__pycache__"])
 )
 app = modal.App("flash-sae", image=image)

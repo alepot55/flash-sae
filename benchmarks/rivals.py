@@ -15,6 +15,11 @@ import torch
 STEPS = 10**6
 
 
+def rate(n_features: int) -> float:
+    """The rate of dictionary_learning and flash-sae, given to the others too."""
+    return 2e-4 / (n_features / 2**14) ** 0.5
+
+
 def import_dictionary_learning():
     """Its trainers need none of nnsight, which the package imports for another module."""
     try:
@@ -85,7 +90,8 @@ class SaeLens:
             )
         config = SAETrainerConfig(
             n_checkpoints=0, checkpoint_path=None, save_final_checkpoint=False,
-            total_training_samples=STEPS * 4096, device=device, autocast=low, lr=2e-4, lr_end=2e-5,
+            total_training_samples=STEPS * 4096, device=device, autocast=low, lr=rate(n_features),
+            lr_end=rate(n_features) / 10,
             lr_scheduler_name="constant", lr_warm_up_steps=1000, adam_beta1=0.9,
             adam_beta2=0.999, lr_decay_steps=0, n_restart_cycles=1,
             train_batch_size_samples=4096, dead_feature_window=1000, feature_sampling_window=2000,
@@ -116,7 +122,8 @@ class Sparsify:
 
         config = SparseCoderConfig(num_latents=n_features, k=k)
         self.sae = SparseCoder(d_model, config, device=device, dtype=torch.float32)
-        self.adam = torch.optim.Adam(self.sae.parameters(), lr=2e-4)
+        self.adam = torch.optim.Adam(self.sae.parameters(), lr=rate(n_features))
+        self.warmup = torch.optim.lr_scheduler.LambdaLR(self.adam, lambda i: min(1, i / 1000))
         self.since_used = torch.zeros(n_features, device=device, dtype=torch.long)
         self.started = False
 
@@ -130,6 +137,7 @@ class Sparsify:
         (out.fvu + out.auxk_loss / 32).backward()
         sae.remove_gradient_parallel_to_decoder_directions()
         self.adam.step()
+        self.warmup.step()
         self.adam.zero_grad()
         sae.set_decoder_norm_to_unit_norm()
         used = torch.zeros_like(dead)
